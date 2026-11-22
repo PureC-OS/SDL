@@ -34,21 +34,232 @@
 
 #include "SDL_purecvideo.h"
 
-#include "video-backend/include/vb.h"
+#include "pg/pg.h"
 
 #define PUREC_DRIVER_NAME  "purec"
 #define PUREC_SURFACE      "_SDL_PureCSurface"
-#define PUREC_MAX_EVENTS   256
+#define PUREC_MIN_W        160
+#define PUREC_MIN_H        120
 
 typedef struct
 {
-    struct vb_window *window;
-    SDL_bool mouse_inside;
-    Uint32 buttons;
+    struct pg_window *window;
+    struct pg_widget *view;
+    SDL_Window *sdl;
+    uint32_t *shot;
+    int shot_w;
+    int shot_h;
+    int dest_x;
+    int dest_y;
+    int dest_w;
+    int dest_h;
+    SDL_bool closed;
 } SDL_WindowData;
 
 static SDL_Window *purec_window;
 static SDL_bool purec_connected;
+
+static void PUREC_Layout(SDL_WindowData *data, const struct pg_rect *r)
+{
+    if (data->shot_w <= 0 || data->shot_h <= 0 || r->w <= 0 || r->h <= 0) {
+        data->dest_x = r->x;
+        data->dest_y = r->y;
+        data->dest_w = 0;
+        data->dest_h = 0;
+        return;
+    }
+    if ((int64_t)r->w * data->shot_h <= (int64_t)r->h * data->shot_w) {
+        data->dest_w = r->w;
+        data->dest_h = (int)((int64_t)data->shot_h * r->w / data->shot_w);
+    } else {
+        data->dest_h = r->h;
+        data->dest_w = (int)((int64_t)data->shot_w * r->h / data->shot_h);
+    }
+    if (data->dest_w < 1) {
+        data->dest_w = 1;
+    }
+    if (data->dest_h < 1) {
+        data->dest_h = 1;
+    }
+    data->dest_x = r->x + (r->w - data->dest_w) / 2;
+    data->dest_y = r->y + (r->h - data->dest_h) / 2;
+}
+
+static void PUREC_ViewDraw(struct pg_widget *w, struct pg_canvas *c)
+{
+    SDL_WindowData *data = (SDL_WindowData *)pg_widget_user(w);
+    int x0, y0, x1, y1, y, x;
+
+    pgc_fill(c, w->rect.x, w->rect.y, w->rect.w, w->rect.h, 0x000000);
+    if (!data || !data->shot) {
+        return;
+    }
+    PUREC_Layout(data, &w->rect);
+    if (data->dest_w <= 0 || data->dest_h <= 0) {
+        return;
+    }
+    x0 = data->dest_x > c->cx0 ? data->dest_x : c->cx0;
+    y0 = data->dest_y > c->cy0 ? data->dest_y : c->cy0;
+    x1 = data->dest_x + data->dest_w < c->cx1 ? data->dest_x + data->dest_w : c->cx1;
+    y1 = data->dest_y + data->dest_h < c->cy1 ? data->dest_y + data->dest_h : c->cy1;
+    for (y = y0; y < y1; ++y) {
+        const uint32_t *src = data->shot + (size_t)((int64_t)(y - data->dest_y) * data->shot_h / data->dest_h) * data->shot_w;
+        uint32_t *row = &c->px[(size_t)y * c->stride];
+        for (x = x0; x < x1; ++x) {
+            row[x] = src[(int64_t)(x - data->dest_x) * data->shot_w / data->dest_w] | 0xFF000000u;
+        }
+    }
+}
+
+static void PUREC_SendText(uint32_t ch)
+{
+    char text[5];
+    if (ch < 32 || ch == 127) {
+        return;
+    }
+    if (ch < 0x80) {
+        text[0] = (char)ch;
+        text[1] = '\0';
+    } else if (ch < 0x800) {
+        text[0] = (char)(0xC0 | (ch >> 6));
+        text[1] = (char)(0x80 | (ch & 0x3F));
+        text[2] = '\0';
+    } else if (ch < 0x10000) {
+        text[0] = (char)(0xE0 | (ch >> 12));
+        text[1] = (char)(0x80 | ((ch >> 6) & 0x3F));
+        text[2] = (char)(0x80 | (ch & 0x3F));
+        text[3] = '\0';
+    } else {
+        text[0] = (char)(0xF0 | (ch >> 18));
+        text[1] = (char)(0x80 | ((ch >> 12) & 0x3F));
+        text[2] = (char)(0x80 | ((ch >> 6) & 0x3F));
+        text[3] = (char)(0x80 | (ch & 0x3F));
+        text[4] = '\0';
+    }
+    SDL_SendKeyboardText(text);
+}
+
+static void PUREC_MapPoint(SDL_WindowData *data, SDL_Window *window, int ex, int ey, int *ox, int *oy)
+{
+    int x = ex;
+    int y = ey;
+    if (data->dest_w > 0 && data->dest_h > 0) {
+        x = (int)((int64_t)(ex - data->dest_x) * window->w / data->dest_w);
+        y = (int)((int64_t)(ey - data->dest_y) * window->h / data->dest_h);
+    }
+    if (x < 0) {
+        x = 0;
+    }
+    if (y < 0) {
+        y = 0;
+    }
+    if (x >= window->w) {
+        x = window->w - 1;
+    }
+    if (y >= window->h) {
+        y = window->h - 1;
+    }
+    *ox = x;
+    *oy = y;
+}
+
+static int PUREC_SDLButton(uint32_t button)
+{
+    if (button == PG_BUTTON_LEFT) {
+        return SDL_BUTTON_LEFT;
+    }
+    if (button == PG_BUTTON_RIGHT) {
+        return SDL_BUTTON_RIGHT;
+    }
+    if (button == PG_BUTTON_MIDDLE) {
+        return SDL_BUTTON_MIDDLE;
+    }
+    return 0;
+}
+
+static bool PUREC_ViewEvent(struct pg_widget *w, const struct pg_event *e)
+{
+    SDL_WindowData *data = (SDL_WindowData *)pg_widget_user(w);
+    SDL_Window *window;
+    int x, y, b;
+
+    if (!data || !data->sdl) {
+        return false;
+    }
+    window = data->sdl;
+    switch (e->type) {
+    case PG_EVENT_KEY_DOWN:
+    case PG_EVENT_KEY_UP:
+        if (e->key > 0 && e->key < SDL_NUM_SCANCODES) {
+            SDL_SendKeyboardKey(e->type == PG_EVENT_KEY_DOWN ? SDL_PRESSED : SDL_RELEASED, (SDL_Scancode)e->key);
+        }
+        if (e->type == PG_EVENT_KEY_DOWN && e->ch) {
+            PUREC_SendText(e->ch);
+        }
+        return true;
+    case PG_EVENT_FOCUS_IN:
+        SDL_SetKeyboardFocus(window);
+        return true;
+    case PG_EVENT_FOCUS_OUT:
+        SDL_SetKeyboardFocus(NULL);
+        return true;
+    case PG_EVENT_ENTER:
+        SDL_SetMouseFocus(window);
+        return true;
+    case PG_EVENT_LEAVE:
+        if (!e->buttons) {
+            SDL_SetMouseFocus(NULL);
+        }
+        return true;
+    case PG_EVENT_POINTER_MOVE:
+        PUREC_MapPoint(data, window, e->x, e->y, &x, &y);
+        SDL_SendMouseMotion(window, 0, 0, x, y);
+        return true;
+    case PG_EVENT_POINTER_DOWN:
+    case PG_EVENT_POINTER_UP:
+        PUREC_MapPoint(data, window, e->x, e->y, &x, &y);
+        SDL_SendMouseMotion(window, 0, 0, x, y);
+        b = PUREC_SDLButton(e->button);
+        if (b) {
+            SDL_SendMouseButton(window, 0, e->type == PG_EVENT_POINTER_DOWN ? SDL_PRESSED : SDL_RELEASED, (Uint8)b);
+        }
+        return true;
+    case PG_EVENT_WHEEL:
+        SDL_SendMouseWheel(window, 0, 0.0f, (float)e->wheel, SDL_MOUSEWHEEL_NORMAL);
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void PUREC_ViewMeasure(struct pg_widget *w, int *width, int *height)
+{
+    (void)w;
+    *width = PUREC_MIN_W;
+    *height = PUREC_MIN_H;
+}
+
+static const struct pg_widget_class purec_view_class = {
+    "sdlview",
+    sizeof(struct pg_widget),
+    PUREC_ViewMeasure,
+    NULL,
+    NULL,
+    PUREC_ViewDraw,
+    NULL,
+    PUREC_ViewEvent,
+    NULL
+};
+
+static bool PUREC_WindowClose(struct pg_window *win, void *userdata)
+{
+    SDL_WindowData *data = (SDL_WindowData *)userdata;
+    (void)win;
+    if (data && data->sdl) {
+        SDL_SendWindowEvent(data->sdl, SDL_WINDOWEVENT_CLOSE, 0, 0);
+    }
+    return false;
+}
 
 static int PUREC_Available(void)
 {
@@ -58,72 +269,6 @@ static int PUREC_Available(void)
 static void PUREC_DeleteDevice(SDL_VideoDevice *device)
 {
     SDL_free(device);
-}
-
-static void PUREC_Present(SDL_Window *window, const SDL_Rect *rect)
-{
-    SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
-    SDL_Surface *surface = (SDL_Surface *)SDL_GetWindowData(window, PUREC_SURFACE);
-    uint32_t *dst;
-    int ww, wh, sw, sh, pitch, y;
-
-    if (!data || !data->window || !surface) {
-        return;
-    }
-    dst = vb_window_pixels(data->window);
-    if (!dst) {
-        return;
-    }
-    ww = vb_window_width(data->window);
-    wh = vb_window_height(data->window);
-    sw = surface->w;
-    sh = surface->h;
-    pitch = surface->pitch / 4;
-
-    if (ww == sw && wh == sh) {
-        SDL_Rect r;
-        r.x = 0;
-        r.y = 0;
-        r.w = sw;
-        r.h = sh;
-        if (rect) {
-            r = *rect;
-            if (r.x < 0) {
-                r.w += r.x;
-                r.x = 0;
-            }
-            if (r.y < 0) {
-                r.h += r.y;
-                r.y = 0;
-            }
-            if (r.x + r.w > sw) {
-                r.w = sw - r.x;
-            }
-            if (r.y + r.h > sh) {
-                r.h = sh - r.y;
-            }
-            if (r.w <= 0 || r.h <= 0) {
-                return;
-            }
-        }
-        for (y = r.y; y < r.y + r.h; ++y) {
-            SDL_memcpy(dst + (size_t)y * ww + r.x,
-                       (const uint32_t *)surface->pixels + (size_t)y * pitch + r.x,
-                       (size_t)r.w * 4);
-        }
-        vb_window_damage(data->window, r.x, r.y, r.w, r.h);
-        return;
-    }
-
-    for (y = 0; y < wh; ++y) {
-        const uint32_t *src = (const uint32_t *)surface->pixels + (size_t)(y * sh / wh) * pitch;
-        uint32_t *row = dst + (size_t)y * ww;
-        int x;
-        for (x = 0; x < ww; ++x) {
-            row[x] = src[x * sw / ww];
-        }
-    }
-    vb_window_damage_all(data->window);
 }
 
 static int PUREC_CreateWindowFramebuffer(_THIS, SDL_Window *window, Uint32 *format, void **pixels, int *pitch)
@@ -152,7 +297,7 @@ static int PUREC_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Re
 {
     SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
     SDL_Surface *surface = (SDL_Surface *)SDL_GetWindowData(window, PUREC_SURFACE);
-    int i;
+    int y;
 
     if (!data || !surface) {
         return SDL_SetError("Couldn't find PureC surface for window");
@@ -160,13 +305,24 @@ static int PUREC_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Re
     if (numrects <= 0) {
         return 0;
     }
-    if (vb_window_width(data->window) != surface->w || vb_window_height(data->window) != surface->h) {
-        PUREC_Present(window, NULL);
-        return 0;
+    if (data->shot_w != surface->w || data->shot_h != surface->h || !data->shot) {
+        SDL_free(data->shot);
+        data->shot = (uint32_t *)SDL_malloc((size_t)surface->w * surface->h * 4);
+        if (!data->shot) {
+            data->shot_w = 0;
+            data->shot_h = 0;
+            return SDL_OutOfMemory();
+        }
+        data->shot_w = surface->w;
+        data->shot_h = surface->h;
     }
-    for (i = 0; i < numrects; ++i) {
-        PUREC_Present(window, &rects[i]);
+    for (y = 0; y < surface->h; ++y) {
+        SDL_memcpy(data->shot + (size_t)y * surface->w,
+                   (const Uint8 *)surface->pixels + (size_t)y * surface->pitch,
+                   (size_t)surface->w * 4);
     }
+    pg_widget_queue_draw(data->view);
+    pg_window_flush(data->window);
     return 0;
 }
 
@@ -182,6 +338,7 @@ static int PUREC_CreateWindow(_THIS, SDL_Window *window)
     int wx, wy, ww, wh;
     int w = window->w;
     int h = window->h;
+    int maxw, maxh;
 
     if (purec_window) {
         return SDL_SetError("PureC supports one SDL window per process");
@@ -189,38 +346,64 @@ static int PUREC_CreateWindow(_THIS, SDL_Window *window)
     if (!purec_connected) {
         return SDL_SetError("No display server");
     }
-    vb_work_area(&wx, &wy, &ww, &wh);
+    pg_work_area(&wx, &wy, &ww, &wh);
     if (ww <= 0 || wh <= 0) {
-        vb_screen_size(&ww, &wh);
+        pg_screen_size(&ww, &wh);
     }
-    if ((window->flags & SDL_WINDOW_FULLSCREEN) || (window->flags & SDL_WINDOW_MAXIMIZED)) {
-        w = ww;
-        h = wh;
+    maxw = ww - 2 * PG_BORDER;
+    maxh = wh - PG_TITLEBAR_HEIGHT - 2 * PG_BORDER;
+    if (maxw > 0 && maxh > 0) {
+        if (w > maxw || h > maxh) {
+            int64_t sw = (int64_t)maxw * h;
+            int64_t sh = (int64_t)maxh * w;
+            if (sw <= sh) {
+                h = (int)((int64_t)h * maxw / w);
+                w = maxw;
+            } else {
+                w = (int)((int64_t)w * maxh / h);
+                h = maxh;
+            }
+        }
     }
-    if (ww > 0 && w > ww) {
-        w = ww;
+    if (w < 1) {
+        w = 1;
     }
-    if (wh > 0 && h > wh) {
-        h = wh;
+    if (h < 1) {
+        h = 1;
     }
-    window->w = w;
-    window->h = h;
 
     data = (SDL_WindowData *)SDL_calloc(1, sizeof(*data));
     if (!data) {
         return SDL_OutOfMemory();
     }
-    data->window = vb_window_create(w, h, window->title ? window->title : "");
+    data->sdl = window;
+    data->window = pg_window_new(window->title ? window->title : "", w, h, PG_WINDOW_RESIZABLE);
     if (!data->window) {
         SDL_free(data);
-        return SDL_SetError("Couldn't create a %dx%d display server window", w, h);
+        return SDL_SetError("Couldn't create a %dx%d window", w, h);
     }
+    data->view = pg_widget_new(&purec_view_class);
+    if (!data->view) {
+        pg_window_destroy(data->window);
+        SDL_free(data);
+        return SDL_OutOfMemory();
+    }
+    pg_widget_set_user(data->view, data);
+    pg_widget_set_expand(data->view, SDL_TRUE, SDL_TRUE);
+    data->view->focusable = true;
+    pg_window_on_close(data->window, PUREC_WindowClose, data);
+    pg_window_set_child(data->window, data->view);
 
     window->driverdata = data;
     purec_window = window;
-    window->flags |= SDL_WINDOW_SHOWN | SDL_WINDOW_INPUT_FOCUS;
+    window->flags |= SDL_WINDOW_SHOWN | SDL_WINDOW_INPUT_FOCUS | SDL_WINDOW_RESIZABLE;
 
+    pg_window_set_focus(data->window, data->view);
     SDL_SetKeyboardFocus(window);
+
+    if ((window->flags & SDL_WINDOW_MAXIMIZED) || (window->flags & SDL_WINDOW_FULLSCREEN)) {
+        pg_window_maximize(data->window);
+    }
     return 0;
 }
 
@@ -230,9 +413,12 @@ static void PUREC_DestroyWindow(_THIS, SDL_Window *window)
     if (!data) {
         return;
     }
+    data->sdl = NULL;
     if (data->window) {
-        vb_window_destroy(data->window);
+        pg_window_destroy(data->window);
+        pg_pump(0);
     }
+    SDL_free(data->shot);
     SDL_free(data);
     window->driverdata = NULL;
     if (purec_window == window) {
@@ -246,45 +432,79 @@ static void PUREC_SetWindowTitle(_THIS, SDL_Window *window)
     if (!data || !data->window) {
         return;
     }
-    vb_window_title(data->window, window->title ? window->title : "");
+    pg_window_set_title(data->window, window->title ? window->title : "");
 }
 
-static void PUREC_Pointer(SDL_Window *window, SDL_WindowData *data, const struct vb_event *ev)
+static void PUREC_SetWindowSize(_THIS, SDL_Window *window)
 {
-    int ww = vb_window_width(data->window);
-    int wh = vb_window_height(data->window);
-    int x = ev->x;
-    int y = ev->y;
-    Uint32 changed = ev->buttons ^ data->buttons;
-    SDL_bool inside;
+    SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
+    int wx, wy, ww, wh, w, h, maxw, maxh;
 
-    if (ww > 0 && wh > 0 && (ww != window->w || wh != window->h)) {
-        x = x * window->w / ww;
-        y = y * window->h / wh;
+    if (!data || !data->window) {
+        return;
     }
-    inside = (ev->x >= 0 && ev->y >= 0 && ev->x < ww && ev->y < wh) ? SDL_TRUE : SDL_FALSE;
+    w = window->w;
+    h = window->h;
+    pg_work_area(&wx, &wy, &ww, &wh);
+    maxw = ww - 2 * PG_BORDER;
+    maxh = wh - PG_TITLEBAR_HEIGHT - 2 * PG_BORDER;
+    if (maxw > 0 && maxh > 0 && (w > maxw || h > maxh)) {
+        if ((int64_t)maxw * h <= (int64_t)maxh * w) {
+            h = (int)((int64_t)h * maxw / w);
+            w = maxw;
+        } else {
+            w = (int)((int64_t)w * maxh / h);
+            h = maxh;
+        }
+    }
+    if (w < 1 || h < 1) {
+        return;
+    }
+    pg_window_resize(data->window, w, h);
+}
 
-    if (inside && !data->mouse_inside) {
-        SDL_SetMouseFocus(window);
-    } else if (!inside && data->mouse_inside && !ev->buttons) {
-        SDL_SetMouseFocus(NULL);
+static void PUREC_MaximizeWindow(_THIS, SDL_Window *window)
+{
+    SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
+    if (data && data->window) {
+        pg_window_maximize(data->window);
     }
-    data->mouse_inside = inside;
-    SDL_SendMouseMotion(window, 0, 0, x, y);
+}
 
-    if (changed & VB_BUTTON_LEFT) {
-        SDL_SendMouseButton(window, 0, (ev->buttons & VB_BUTTON_LEFT) ? SDL_PRESSED : SDL_RELEASED, SDL_BUTTON_LEFT);
+static void PUREC_MinimizeWindow(_THIS, SDL_Window *window)
+{
+    SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
+    if (data && data->window) {
+        pg_window_minimize(data->window);
     }
-    if (changed & VB_BUTTON_RIGHT) {
-        SDL_SendMouseButton(window, 0, (ev->buttons & VB_BUTTON_RIGHT) ? SDL_PRESSED : SDL_RELEASED, SDL_BUTTON_RIGHT);
-    }
-    if (changed & VB_BUTTON_MIDDLE) {
-        SDL_SendMouseButton(window, 0, (ev->buttons & VB_BUTTON_MIDDLE) ? SDL_PRESSED : SDL_RELEASED, SDL_BUTTON_MIDDLE);
-    }
-    data->buttons = ev->buttons;
+}
 
-    if (ev->wheel) {
-        SDL_SendMouseWheel(window, 0, 0.0f, (float)ev->wheel, SDL_MOUSEWHEEL_NORMAL);
+static void PUREC_RestoreWindow(_THIS, SDL_Window *window)
+{
+    SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
+    if (data && data->window) {
+        pg_window_restore(data->window);
+    }
+}
+
+static void PUREC_RaiseWindow(_THIS, SDL_Window *window)
+{
+    SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
+    if (data && data->window) {
+        pg_window_raise(data->window);
+    }
+}
+
+static void PUREC_SetWindowFullscreen(_THIS, SDL_Window *window, SDL_VideoDisplay *display, SDL_bool fullscreen)
+{
+    SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
+    if (!data || !data->window) {
+        return;
+    }
+    if (fullscreen) {
+        pg_window_fullscreen(data->window);
+    } else {
+        pg_window_restore(data->window);
     }
 }
 
@@ -292,65 +512,14 @@ static void PUREC_PumpEvents(_THIS)
 {
     SDL_Window *window = purec_window;
     SDL_WindowData *data;
-    struct vb_event ev;
-    int budget;
 
     if (!window || !window->driverdata) {
         return;
     }
     data = (SDL_WindowData *)window->driverdata;
-
-    for (budget = PUREC_MAX_EVENTS; budget > 0; --budget) {
-        int r = vb_next_event(&ev, 0);
-        if (r < 0) {
-            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_CLOSE, 0, 0);
-            return;
-        }
-        if (r == 0) {
-            break;
-        }
-        switch (ev.type) {
-        case VB_EVENT_CLOSE:
-            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_CLOSE, 0, 0);
-            return;
-        case VB_EVENT_DISCONNECT:
-            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_CLOSE, 0, 0);
-            return;
-        case VB_EVENT_KEY:
-            if (ev.key > 0 && ev.key < SDL_NUM_SCANCODES) {
-                SDL_SendKeyboardKey(ev.pressed ? SDL_PRESSED : SDL_RELEASED, (SDL_Scancode)ev.key);
-            }
-            if (ev.pressed) {
-                char c = vb_key_char(&ev);
-                if (c >= 32 && c < 127) {
-                    char text[2] = { c, '\0' };
-                    SDL_SendKeyboardText(text);
-                }
-            }
-            break;
-        case VB_EVENT_FOCUS:
-            if (ev.focused) {
-                SDL_SetKeyboardFocus(window);
-            } else {
-                SDL_SetKeyboardFocus(NULL);
-            }
-            break;
-        case VB_EVENT_ENTER:
-            SDL_SetMouseFocus(window);
-            data->mouse_inside = SDL_TRUE;
-            break;
-        case VB_EVENT_LEAVE:
-            if (!data->buttons) {
-                SDL_SetMouseFocus(NULL);
-            }
-            data->mouse_inside = SDL_FALSE;
-            break;
-        case VB_EVENT_POINTER:
-            PUREC_Pointer(window, data, &ev);
-            break;
-        default:
-            break;
-        }
+    if (!pg_pump(0) && !data->closed) {
+        data->closed = SDL_TRUE;
+        SDL_SendWindowEvent(window, SDL_WINDOWEVENT_CLOSE, 0, 0);
     }
 }
 
@@ -361,11 +530,11 @@ static int PUREC_VideoInit(_THIS)
     int w = 0;
     int h = 0;
 
-    if (vb_connect() != 0) {
+    if (!pg_init(0, NULL)) {
         return SDL_SetError("Couldn't connect to the display server");
     }
     purec_connected = SDL_TRUE;
-    vb_screen_size(&w, &h);
+    pg_screen_size(&w, &h);
     if (w <= 0 || h <= 0) {
         return SDL_SetError("No display available");
     }
@@ -390,7 +559,7 @@ static void PUREC_VideoQuit(_THIS)
 {
     purec_window = NULL;
     if (purec_connected) {
-        vb_disconnect();
+        pg_shutdown();
         purec_connected = SDL_FALSE;
     }
 }
@@ -414,6 +583,12 @@ static SDL_VideoDevice *PUREC_CreateDevice(void)
     device->CreateSDLWindow = PUREC_CreateWindow;
     device->DestroyWindow = PUREC_DestroyWindow;
     device->SetWindowTitle = PUREC_SetWindowTitle;
+    device->SetWindowSize = PUREC_SetWindowSize;
+    device->MaximizeWindow = PUREC_MaximizeWindow;
+    device->MinimizeWindow = PUREC_MinimizeWindow;
+    device->RestoreWindow = PUREC_RestoreWindow;
+    device->RaiseWindow = PUREC_RaiseWindow;
+    device->SetWindowFullscreen = PUREC_SetWindowFullscreen;
     device->CreateWindowFramebuffer = PUREC_CreateWindowFramebuffer;
     device->UpdateWindowFramebuffer = PUREC_UpdateWindowFramebuffer;
     device->DestroyWindowFramebuffer = PUREC_DestroyWindowFramebuffer;
