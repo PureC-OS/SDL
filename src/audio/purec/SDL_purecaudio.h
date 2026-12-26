@@ -33,8 +33,7 @@ struct SDL_PrivateAudioData
     Uint8 *buffer;
     SDL_bool silent;
     SDL_bool running;
-    Uint64 origin_ms;
-    Uint64 produced;
+    Uint32 staged;
 };
 
 #endif /* SDL_purecaudio_h_ */

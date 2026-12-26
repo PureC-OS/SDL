@@ -22,9 +22,8 @@
 
 #ifdef SDL_AUDIO_DRIVER_PUREC
 
-/* PureC OS audio driver on top of the kernel PCM stream (22050 Hz, mono,
-   signed 16-bit). SDL converts whatever the application asks for to that
-   format and runs the callback in its own audio thread. */
+/* PureC OS audio driver on top of the kernel PCM stream (44100 Hz, stereo,
+   signed 16-bit). SDL runs the application's callback in its own audio thread. */
 
 #include "SDL_audio.h"
 #include "SDL_timer.h"
@@ -33,16 +32,19 @@
 
 #include "libaudio/include/pureaudio.h"
 #include "libc/include/purec.h"
+#include "libc/include/purec/abi/syscall.h"
 
-#define PUREC_AUDIO_RATE  22050
-#define PUREC_LEAD_FRAMES 4096
-#define PUREC_MAX_SAMPLES 1024
+#define PUREC_AUDIO_RATE    44100
+#define PUREC_LEAD_FRAMES   2560
+#define PUREC_MAX_SAMPLES   512
+#define PUREC_PCM_STEREO44  1
 
 static SDL_bool purec_opened;
 
-static Uint64 PUREC_PlayedFrames(const struct SDL_PrivateAudioData *hidden)
+/* 44100 Hz frames the card has not played yet, negative when the stream is stopped. */
+static int PUREC_Queued(void)
 {
-    return (SDL_GetTicks64() - hidden->origin_ms) * PUREC_AUDIO_RATE / 1000;
+    return (int)pc_syscall(SYS_AUDIO_UPDATE, 0, 0, 0);
 }
 
 static void PUREC_Restart(struct SDL_PrivateAudioData *hidden)
@@ -51,7 +53,7 @@ static void PUREC_Restart(struct SDL_PrivateAudioData *hidden)
         pc_audio_pcm_stop();
     }
     hidden->running = SDL_FALSE;
-    hidden->produced = 0;
+    hidden->staged = 0;
 }
 
 static void PUREC_CloseDevice(_THIS)
@@ -75,7 +77,7 @@ static int PUREC_OpenDevice(_THIS, const char *devname)
         return SDL_OutOfMemory();
     }
     _this->spec.freq = PUREC_AUDIO_RATE;
-    _this->spec.channels = 1;
+    _this->spec.channels = 2;
     _this->spec.format = AUDIO_S16SYS;
     if (_this->spec.samples > PUREC_MAX_SAMPLES) {
         _this->spec.samples = PUREC_MAX_SAMPLES;
@@ -107,31 +109,35 @@ static void PUREC_PlayDevice(_THIS)
     const Sint16 *frames = (const Sint16 *)hidden->buffer;
     Uint32 left = _this->spec.samples;
 
-    if (hidden->running && PUREC_PlayedFrames(hidden) > hidden->produced) {
-        PUREC_Restart(hidden);
+    if (hidden->silent) {
+        return;
     }
-    while (left && !hidden->silent && !SDL_AtomicGet(&_this->shutdown)) {
-        int32_t pushed = pc_audio_pcm_push(frames, left);
-        if (pushed == -2 || pushed == 0) {
-            pa_update();
-            SDL_Delay(5);
+    while (left && !SDL_AtomicGet(&_this->shutdown)) {
+        int pushed = (int)pc_syscall(SYS_AUDIO_PCM_PUSH, (uint64_t)(uintptr_t)frames, left, PUREC_PCM_STEREO44);
+        if (pushed == -2) {
+            if (PUREC_Queued() < 0) {
+                PUREC_Restart(hidden);
+                pc_audio_pcm_stop();
+            }
+            SDL_Delay(2);
             continue;
         }
-        if (pushed < 0) {
+        if (pushed <= 0) {
             SDL_OpenedAudioDeviceDisconnected(_this);
             return;
         }
-        frames += pushed;
+        frames += pushed * 2;
         left -= (Uint32)pushed;
     }
-    hidden->produced += _this->spec.samples;
-    if (!hidden->running && hidden->produced >= PUREC_LEAD_FRAMES) {
-        if (!hidden->silent && pc_audio_pcm_start() != 0) {
-            SDL_OpenedAudioDeviceDisconnected(_this);
-            return;
+    if (!hidden->running) {
+        hidden->staged += _this->spec.samples;
+        if (hidden->staged >= PUREC_LEAD_FRAMES) {
+            if (pc_audio_pcm_start() != 0) {
+                SDL_OpenedAudioDeviceDisconnected(_this);
+                return;
+            }
+            hidden->running = SDL_TRUE;
         }
-        hidden->running = SDL_TRUE;
-        hidden->origin_ms = SDL_GetTicks64();
     }
 }
 
@@ -139,14 +145,21 @@ static void PUREC_WaitDevice(_THIS)
 {
     struct SDL_PrivateAudioData *hidden = _this->hidden;
 
+    if (hidden->silent) {
+        SDL_Delay(_this->spec.samples * 1000 / PUREC_AUDIO_RATE);
+        return;
+    }
     while (hidden->running && !SDL_AtomicGet(&_this->shutdown)) {
-        if (!hidden->silent) {
-            pa_update();
-        }
-        if (hidden->produced <= PUREC_PlayedFrames(hidden) + PUREC_LEAD_FRAMES) {
+        int queued = PUREC_Queued();
+        if (queued < 0) {
+            hidden->running = SDL_FALSE;
+            hidden->staged = 0;
             break;
         }
-        SDL_Delay(5);
+        if (queued + _this->spec.samples <= PUREC_LEAD_FRAMES) {
+            break;
+        }
+        SDL_Delay(3);
     }
 }
 
