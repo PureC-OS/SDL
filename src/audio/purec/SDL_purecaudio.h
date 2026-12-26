@@ -28,9 +28,14 @@
 /* Hidden "this" pointer for the audio functions */
 #define _THIS SDL_AudioDevice *_this
 
-/* There are no threads on PureC OS: this is called from SDL_PumpEvents()
-   and SDL_Delay() and runs the application's audio callback in place. */
-extern void PUREC_PumpAudio(void);
+struct SDL_PrivateAudioData
+{
+    Uint8 *buffer;
+    SDL_bool silent;
+    SDL_bool running;
+    Uint64 origin_ms;
+    Uint64 produced;
+};
 
 #endif /* SDL_purecaudio_h_ */
 

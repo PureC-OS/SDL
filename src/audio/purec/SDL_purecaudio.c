@@ -22,165 +22,132 @@
 
 #ifdef SDL_AUDIO_DRIVER_PUREC
 
-/* PureC OS audio driver on top of the PureAudio PCM stream (22050 Hz, mono,
+/* PureC OS audio driver on top of the kernel PCM stream (22050 Hz, mono,
    signed 16-bit). SDL converts whatever the application asks for to that
-   format; the callback runs from PUREC_PumpAudio(). */
+   format and runs the callback in its own audio thread. */
 
 #include "SDL_audio.h"
+#include "SDL_timer.h"
 #include "../SDL_audio_c.h"
-#include "../SDL_sysaudio.h"
 #include "SDL_purecaudio.h"
 
 #include "libaudio/include/pureaudio.h"
 #include "libc/include/purec.h"
 
-#define PUREC_AUDIO_RATE 22050
-#define PUREC_RING_BYTES 65536
+#define PUREC_AUDIO_RATE  22050
+#define PUREC_LEAD_FRAMES 4096
+#define PUREC_MAX_SAMPLES 1024
 
-static SDL_AudioDevice *purec_device;
-static Uint8 purec_ring[PUREC_RING_BYTES];
-static size_t purec_ring_head;
-static size_t purec_ring_tail;
-static size_t purec_ring_count;
-static SDL_bool purec_silent;
-static Uint64 purec_silent_start_ms;
-static Uint64 purec_silent_frames;
+static SDL_bool purec_opened;
 
-static Uint64 purec_uptime_ms(void)
+static Uint64 PUREC_PlayedFrames(const struct SDL_PrivateAudioData *hidden)
 {
-    struct time_info info;
-    if (pc_time_get(&info) != 0) {
-        return 0;
-    }
-    return info.uptime_ms;
+    return (SDL_GetTicks64() - hidden->origin_ms) * PUREC_AUDIO_RATE / 1000;
 }
 
-static void ring_put(const Uint8 *data, size_t length)
+static void PUREC_Restart(struct SDL_PrivateAudioData *hidden)
 {
-    size_t i;
-    for (i = 0; i < length && purec_ring_count < PUREC_RING_BYTES; ++i) {
-        purec_ring[purec_ring_head] = data[i];
-        purec_ring_head = (purec_ring_head + 1) % PUREC_RING_BYTES;
-        ++purec_ring_count;
+    if (hidden->running && !hidden->silent) {
+        pc_audio_pcm_stop();
     }
-}
-
-static void ring_get(Uint8 *out, size_t length)
-{
-    size_t i;
-    for (i = 0; i < length; ++i) {
-        if (purec_ring_count == 0) {
-            out[i] = 0;
-            continue;
-        }
-        out[i] = purec_ring[purec_ring_tail];
-        purec_ring_tail = (purec_ring_tail + 1) % PUREC_RING_BYTES;
-        --purec_ring_count;
-    }
-}
-
-static void PUREC_ProduceChunk(SDL_AudioDevice *device)
-{
-    Uint8 *data = device->work_buffer;
-    int data_len = device->callbackspec.size;
-
-    SDL_LockMutex(device->mixer_lock);
-    if (SDL_AtomicGet(&device->paused)) {
-        SDL_memset(data, device->callbackspec.silence, data_len);
-    } else {
-        device->callbackspec.callback(device->callbackspec.userdata, data, data_len);
-    }
-    SDL_UnlockMutex(device->mixer_lock);
-
-    if (device->stream) {
-        Uint8 converted[4096];
-        int got;
-        SDL_AudioStreamPut(device->stream, data, data_len);
-        while ((got = SDL_AudioStreamGet(device->stream, converted, sizeof(converted))) > 0) {
-            ring_put(converted, (size_t)got);
-        }
-    } else {
-        ring_put(data, (size_t)data_len);
-    }
-}
-
-static void PUREC_Fill(Sint16 *frames, Uint32 count, void *user)
-{
-    SDL_AudioDevice *device = (SDL_AudioDevice *)user;
-    size_t wanted = (size_t)count * sizeof(Sint16);
-    int guard = 64;
-
-    while (purec_ring_count < wanted && guard-- > 0) {
-        PUREC_ProduceChunk(device);
-    }
-    ring_get((Uint8 *)frames, wanted);
-}
-
-void PUREC_PumpAudio(void)
-{
-    if (!purec_device) {
-        return;
-    }
-    if (pa_stream_is_open()) {
-        pa_stream_pump();
-    } else if (purec_silent) {
-        Sint16 sink[1024];
-        Uint64 due = (purec_uptime_ms() - purec_silent_start_ms) * PUREC_AUDIO_RATE / 1000;
-        if (due > purec_silent_frames + PUREC_AUDIO_RATE) {
-            purec_silent_frames = due - PUREC_AUDIO_RATE / 4;
-        }
-        while (purec_silent_frames < due) {
-            Uint64 left = due - purec_silent_frames;
-            Uint32 count = left > 1024 ? 1024 : (Uint32)left;
-            PUREC_Fill(sink, count, purec_device);
-            purec_silent_frames += count;
-        }
-    }
-}
-
-static int PUREC_OpenDevice(_THIS, const char *devname)
-{
-    if (purec_device) {
-        return SDL_SetError("PureC audio supports one playback device");
-    }
-
-    _this->spec.freq = PUREC_AUDIO_RATE;
-    _this->spec.channels = 1;
-    _this->spec.format = AUDIO_S16SYS;
-    SDL_CalculateAudioSpec(&_this->spec);
-
-    purec_ring_head = purec_ring_tail = purec_ring_count = 0;
-    purec_silent = SDL_FALSE;
-    if (pa_stream_open((pa_stream_fill_fn)PUREC_Fill, _this) != 0) {
-        purec_silent = SDL_TRUE;
-        purec_silent_start_ms = purec_uptime_ms();
-        purec_silent_frames = 0;
-    }
-    purec_device = _this;
-    _this->hidden = (void *)0x1;
-    return 0;
+    hidden->running = SDL_FALSE;
+    hidden->produced = 0;
 }
 
 static void PUREC_CloseDevice(_THIS)
 {
-    if (purec_device == _this) {
-        pa_stream_close();
-        purec_device = NULL;
-        purec_silent = SDL_FALSE;
+    PUREC_Restart(_this->hidden);
+    SDL_free(_this->hidden->buffer);
+    SDL_free(_this->hidden);
+    purec_opened = SDL_FALSE;
+}
+
+static int PUREC_OpenDevice(_THIS, const char *devname)
+{
+    struct pa_status status;
+    struct SDL_PrivateAudioData *hidden;
+
+    if (purec_opened) {
+        return SDL_SetError("PureC audio supports one playback device");
+    }
+    hidden = (struct SDL_PrivateAudioData *)SDL_calloc(1, sizeof(*hidden));
+    if (!hidden) {
+        return SDL_OutOfMemory();
+    }
+    _this->spec.freq = PUREC_AUDIO_RATE;
+    _this->spec.channels = 1;
+    _this->spec.format = AUDIO_S16SYS;
+    if (_this->spec.samples > PUREC_MAX_SAMPLES) {
+        _this->spec.samples = PUREC_MAX_SAMPLES;
+    }
+    SDL_CalculateAudioSpec(&_this->spec);
+    hidden->buffer = (Uint8 *)SDL_malloc(_this->spec.size);
+    if (!hidden->buffer) {
+        SDL_free(hidden);
+        return SDL_OutOfMemory();
+    }
+    /* No sound card: drop the samples at clock speed, programs still need callbacks. */
+    hidden->silent = (pa_get_status(&status) != 0 || !status.pcm_ready) ? SDL_TRUE : SDL_FALSE;
+    if (!hidden->silent) {
+        pc_audio_pcm_stop();
+    }
+    _this->hidden = hidden;
+    purec_opened = SDL_TRUE;
+    return 0;
+}
+
+static Uint8 *PUREC_GetDeviceBuf(_THIS)
+{
+    return _this->hidden->buffer;
+}
+
+static void PUREC_PlayDevice(_THIS)
+{
+    struct SDL_PrivateAudioData *hidden = _this->hidden;
+    const Sint16 *frames = (const Sint16 *)hidden->buffer;
+    Uint32 left = _this->spec.samples;
+
+    if (hidden->running && PUREC_PlayedFrames(hidden) > hidden->produced) {
+        PUREC_Restart(hidden);
+    }
+    while (left && !hidden->silent && !SDL_AtomicGet(&_this->shutdown)) {
+        int32_t pushed = pc_audio_pcm_push(frames, left);
+        if (pushed == -2 || pushed == 0) {
+            pa_update();
+            SDL_Delay(5);
+            continue;
+        }
+        if (pushed < 0) {
+            SDL_OpenedAudioDeviceDisconnected(_this);
+            return;
+        }
+        frames += pushed;
+        left -= (Uint32)pushed;
+    }
+    hidden->produced += _this->spec.samples;
+    if (!hidden->running && hidden->produced >= PUREC_LEAD_FRAMES) {
+        if (!hidden->silent && pc_audio_pcm_start() != 0) {
+            SDL_OpenedAudioDeviceDisconnected(_this);
+            return;
+        }
+        hidden->running = SDL_TRUE;
+        hidden->origin_ms = SDL_GetTicks64();
     }
 }
 
 static void PUREC_WaitDevice(_THIS)
 {
-}
+    struct SDL_PrivateAudioData *hidden = _this->hidden;
 
-static void PUREC_PlayDevice(_THIS)
-{
-}
-
-static Uint8 *PUREC_GetDeviceBuf(_THIS)
-{
-    return NULL;
+    while (hidden->running && !SDL_AtomicGet(&_this->shutdown)) {
+        if (!hidden->silent) {
+            pa_update();
+        }
+        if (hidden->produced <= PUREC_PlayedFrames(hidden) + PUREC_LEAD_FRAMES) {
+            break;
+        }
+        SDL_Delay(5);
+    }
 }
 
 static SDL_bool PUREC_Init(SDL_AudioDriverImpl *impl)
@@ -190,7 +157,6 @@ static SDL_bool PUREC_Init(SDL_AudioDriverImpl *impl)
     impl->WaitDevice = PUREC_WaitDevice;
     impl->PlayDevice = PUREC_PlayDevice;
     impl->GetDeviceBuf = PUREC_GetDeviceBuf;
-    impl->ProvidesOwnCallbackThread = SDL_TRUE;
     impl->OnlyHasDefaultOutputDevice = SDL_TRUE;
     return SDL_TRUE;
 }

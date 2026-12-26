@@ -63,8 +63,12 @@
 #ifndef __NACL__
 /* List of signals to mask in the subthreads */
 static const int sig_list[] = {
-    SIGHUP, SIGINT, SIGQUIT, SIGPIPE, SIGALRM, SIGTERM, SIGCHLD, SIGWINCH,
-    SIGVTALRM, SIGPROF, 0
+    SIGHUP, SIGINT, SIGQUIT, SIGPIPE, SIGALRM, SIGTERM, SIGCHLD, 
+#ifndef __PUREC__
+    SIGWINCH,
+    SIGVTALRM, SIGPROF,
+#endif
+    0
 };
 #endif
 
@@ -188,7 +192,7 @@ SDL_threadID SDL_ThreadID(void)
 
 int SDL_SYS_SetThreadPriority(SDL_ThreadPriority priority)
 {
-#if defined(__NACL__) || defined(__RISCOS__) || defined(__OS2__)
+#if defined(__NACL__) || defined(__RISCOS__) || defined(__OS2__) || defined(__PUREC__)
     /* FIXME: Setting thread priority does not seem to be supported in NACL */
     return 0;
 #else

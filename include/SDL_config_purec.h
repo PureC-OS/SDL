@@ -43,14 +43,18 @@
 #define HAVE_MEMMOVE    1
 #define HAVE_MEMCMP     1
 
-/* No threads, no dynamic loading, no extra input devices. */
-#define SDL_THREADS_DISABLED    1
+#define SDL_THREAD_PTHREAD      1
+#define SDL_THREAD_PTHREAD_RECURSIVE_MUTEX 1
+#define HAVE_SEM_TIMEDWAIT      1
+#define HAVE_PTHREAD_SETNAME_NP 1
+#define HAVE_CLOCK_GETTIME      1
+
+/* No dynamic loading, no extra input devices. */
 #define SDL_LOADSO_DISABLED     1
 #define SDL_JOYSTICK_DISABLED   1
 #define SDL_HAPTIC_DISABLED     1
 #define SDL_HIDAPI_DISABLED     1
 #define SDL_SENSOR_DISABLED     1
-#define SDL_TIMERS_DISABLED     1
 
 #define SDL_TIMER_PUREC         1
 #define SDL_AUDIO_DRIVER_PUREC  1
