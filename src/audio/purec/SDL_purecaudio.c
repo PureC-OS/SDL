@@ -35,7 +35,7 @@
 #include "libc/include/purec/abi/syscall.h"
 
 #define PUREC_AUDIO_RATE    44100
-#define PUREC_LEAD_FRAMES   2560
+#define PUREC_LEAD_FRAMES   3072
 #define PUREC_MAX_SAMPLES   512
 #define PUREC_PCM_STEREO44  1
 
