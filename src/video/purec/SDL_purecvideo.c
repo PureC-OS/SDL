@@ -24,6 +24,7 @@
 #ifdef SDL_VIDEO_DRIVER_PUREC
 
 #include "SDL_video.h"
+#include "SDL_timer.h"
 #include "SDL_mouse.h"
 #include "../SDL_sysvideo.h"
 #include "../SDL_pixels_c.h"
@@ -35,6 +36,8 @@
 #include "SDL_purecvideo.h"
 
 #include "pg/pg.h"
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 #define PUREC_DRIVER_NAME  "purec"
 #define PUREC_SURFACE      "_SDL_PureCSurface"
@@ -46,9 +49,11 @@ typedef struct
     struct pg_window *window;
     struct pg_widget *view;
     SDL_Window *sdl;
-    uint32_t *shot;
-    int shot_w;
-    int shot_h;
+    SDL_Surface *shot;
+    uint32_t *columns;
+    int columns_from;
+    int columns_to;
+    SDL_bool app_resizable;
     int dest_x;
     int dest_y;
     int dest_w;
@@ -58,22 +63,27 @@ typedef struct
 
 static SDL_Window *purec_window;
 static SDL_bool purec_connected;
+static int purec_wake_fd = -1;
+static uint32_t purec_wake_watch;
 
 static void PUREC_Layout(SDL_WindowData *data, const struct pg_rect *r)
 {
-    if (data->shot_w <= 0 || data->shot_h <= 0 || r->w <= 0 || r->h <= 0) {
+    int shot_w = data->shot->w;
+    int shot_h = data->shot->h;
+
+    if (shot_w <= 0 || shot_h <= 0 || r->w <= 0 || r->h <= 0) {
         data->dest_x = r->x;
         data->dest_y = r->y;
         data->dest_w = 0;
         data->dest_h = 0;
         return;
     }
-    if ((int64_t)r->w * data->shot_h <= (int64_t)r->h * data->shot_w) {
+    if ((int64_t)r->w * shot_h <= (int64_t)r->h * shot_w) {
         data->dest_w = r->w;
-        data->dest_h = (int)((int64_t)data->shot_h * r->w / data->shot_w);
+        data->dest_h = (int)((int64_t)shot_h * r->w / shot_w);
     } else {
         data->dest_h = r->h;
-        data->dest_w = (int)((int64_t)data->shot_w * r->h / data->shot_h);
+        data->dest_w = (int)((int64_t)shot_w * r->h / shot_h);
     }
     if (data->dest_w < 1) {
         data->dest_w = 1;
@@ -85,28 +95,65 @@ static void PUREC_Layout(SDL_WindowData *data, const struct pg_rect *r)
     data->dest_y = r->y + (r->h - data->dest_h) / 2;
 }
 
+static SDL_bool PUREC_MapColumns(SDL_WindowData *data)
+{
+    uint32_t *columns;
+    int x;
+
+    if (data->columns && data->columns_from == data->shot->w && data->columns_to == data->dest_w) {
+        return SDL_TRUE;
+    }
+    columns = (uint32_t *)SDL_realloc(data->columns, (size_t)data->dest_w * sizeof(*columns));
+    if (!columns) {
+        return SDL_FALSE;
+    }
+    for (x = 0; x < data->dest_w; ++x) {
+        columns[x] = (uint32_t)((int64_t)x * data->shot->w / data->dest_w);
+    }
+    data->columns = columns;
+    data->columns_from = data->shot->w;
+    data->columns_to = data->dest_w;
+    return SDL_TRUE;
+}
+
 static void PUREC_ViewDraw(struct pg_widget *w, struct pg_canvas *c)
 {
     SDL_WindowData *data = (SDL_WindowData *)pg_widget_user(w);
+    const struct pg_rect *r = &w->rect;
     int x0, y0, x1, y1, y, x;
+    SDL_bool same;
 
-    pgc_fill(c, w->rect.x, w->rect.y, w->rect.w, w->rect.h, 0x000000);
     if (!data || !data->shot) {
+        pgc_fill(c, r->x, r->y, r->w, r->h, 0x000000);
         return;
     }
-    PUREC_Layout(data, &w->rect);
-    if (data->dest_w <= 0 || data->dest_h <= 0) {
+    PUREC_Layout(data, r);
+    same = data->dest_w == data->shot->w && data->dest_h == data->shot->h;
+    if (data->dest_w <= 0 || data->dest_h <= 0 || (!same && !PUREC_MapColumns(data))) {
+        pgc_fill(c, r->x, r->y, r->w, r->h, 0x000000);
         return;
     }
+    pgc_fill(c, r->x, r->y, r->w, data->dest_y - r->y, 0x000000);
+    pgc_fill(c, r->x, data->dest_y + data->dest_h, r->w, r->y + r->h - data->dest_y - data->dest_h, 0x000000);
+    pgc_fill(c, r->x, data->dest_y, data->dest_x - r->x, data->dest_h, 0x000000);
+    pgc_fill(c, data->dest_x + data->dest_w, data->dest_y, r->x + r->w - data->dest_x - data->dest_w, data->dest_h, 0x000000);
     x0 = data->dest_x > c->cx0 ? data->dest_x : c->cx0;
     y0 = data->dest_y > c->cy0 ? data->dest_y : c->cy0;
     x1 = data->dest_x + data->dest_w < c->cx1 ? data->dest_x + data->dest_w : c->cx1;
     y1 = data->dest_y + data->dest_h < c->cy1 ? data->dest_y + data->dest_h : c->cy1;
+    if (x0 >= x1) {
+        return;
+    }
     for (y = y0; y < y1; ++y) {
-        const uint32_t *src = data->shot + (size_t)((int64_t)(y - data->dest_y) * data->shot_h / data->dest_h) * data->shot_w;
+        int from = same ? y - data->dest_y : (int)((int64_t)(y - data->dest_y) * data->shot->h / data->dest_h);
+        const uint32_t *src = (const uint32_t *)((const Uint8 *)data->shot->pixels + (size_t)from * data->shot->pitch);
         uint32_t *row = &c->px[(size_t)y * c->stride];
+        if (same) {
+            SDL_memcpy(row + x0, src + (x0 - data->dest_x), (size_t)(x1 - x0) * 4);
+            continue;
+        }
         for (x = x0; x < x1; ++x) {
-            row[x] = src[(int64_t)(x - data->dest_x) * data->shot_w / data->dest_w] | 0xFF000000u;
+            row[x] = src[data->columns[x - data->dest_x]] | 0xFF000000u;
         }
     }
 }
@@ -271,6 +318,14 @@ static void PUREC_DeleteDevice(SDL_VideoDevice *device)
     SDL_free(device);
 }
 
+static void PUREC_ForgetSurface(SDL_Window *window)
+{
+    SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
+    if (data) {
+        data->shot = NULL;
+    }
+}
+
 static int PUREC_CreateWindowFramebuffer(_THIS, SDL_Window *window, Uint32 *format, void **pixels, int *pitch)
 {
     SDL_Surface *surface;
@@ -283,6 +338,7 @@ static int PUREC_CreateWindowFramebuffer(_THIS, SDL_Window *window, Uint32 *form
         return -1;
     }
 
+    PUREC_ForgetSurface(window);
     surface = (SDL_Surface *)SDL_SetWindowData(window, PUREC_SURFACE, surface);
     SDL_FreeSurface(surface);
     surface = (SDL_Surface *)SDL_GetWindowData(window, PUREC_SURFACE);
@@ -297,7 +353,6 @@ static int PUREC_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Re
 {
     SDL_WindowData *data = (SDL_WindowData *)window->driverdata;
     SDL_Surface *surface = (SDL_Surface *)SDL_GetWindowData(window, PUREC_SURFACE);
-    int y;
 
     if (!data || !surface) {
         return SDL_SetError("Couldn't find PureC surface for window");
@@ -305,22 +360,7 @@ static int PUREC_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Re
     if (numrects <= 0) {
         return 0;
     }
-    if (data->shot_w != surface->w || data->shot_h != surface->h || !data->shot) {
-        SDL_free(data->shot);
-        data->shot = (uint32_t *)SDL_malloc((size_t)surface->w * surface->h * 4);
-        if (!data->shot) {
-            data->shot_w = 0;
-            data->shot_h = 0;
-            return SDL_OutOfMemory();
-        }
-        data->shot_w = surface->w;
-        data->shot_h = surface->h;
-    }
-    for (y = 0; y < surface->h; ++y) {
-        SDL_memcpy(data->shot + (size_t)y * surface->w,
-                   (const Uint8 *)surface->pixels + (size_t)y * surface->pitch,
-                   (size_t)surface->w * 4);
-    }
+    data->shot = surface;
     pg_widget_queue_draw(data->view);
     pg_window_flush(data->window);
     return 0;
@@ -328,6 +368,7 @@ static int PUREC_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Re
 
 static void PUREC_DestroyWindowFramebuffer(_THIS, SDL_Window *window)
 {
+    PUREC_ForgetSurface(window);
     SDL_Surface *surface = (SDL_Surface *)SDL_SetWindowData(window, PUREC_SURFACE, NULL);
     SDL_FreeSurface(surface);
 }
@@ -377,6 +418,7 @@ static int PUREC_CreateWindow(_THIS, SDL_Window *window)
         return SDL_OutOfMemory();
     }
     data->sdl = window;
+    data->app_resizable = (window->flags & SDL_WINDOW_RESIZABLE) ? SDL_TRUE : SDL_FALSE;
     data->window = pg_window_new(window->title ? window->title : "", w, h, PG_WINDOW_RESIZABLE);
     if (!data->window) {
         SDL_free(data);
@@ -418,7 +460,7 @@ static void PUREC_DestroyWindow(_THIS, SDL_Window *window)
         pg_window_destroy(data->window);
         pg_pump(0);
     }
-    SDL_free(data->shot);
+    SDL_free(data->columns);
     SDL_free(data);
     window->driverdata = NULL;
     if (purec_window == window) {
@@ -520,7 +562,36 @@ static void PUREC_PumpEvents(_THIS)
     if (!pg_pump(0) && !data->closed) {
         data->closed = SDL_TRUE;
         SDL_SendWindowEvent(window, SDL_WINDOWEVENT_CLOSE, 0, 0);
+        return;
     }
+    if (data->app_resizable) {
+        int w = 0, h = 0;
+        pg_window_size(data->window, &w, &h);
+        if (w > 0 && h > 0 && (w != window->w || h != window->h)) {
+            SDL_SendWindowEvent(window, SDL_WINDOWEVENT_RESIZED, w, h);
+        }
+    }
+}
+
+static void PUREC_WakeDrain(int fd, uint32_t events, void *data)
+{
+    eventfd_t value;
+    eventfd_read(fd, &value);
+}
+
+static int PUREC_WaitEventTimeout(_THIS, int timeout)
+{
+    Uint32 start = SDL_GetTicks();
+
+    if (!pg_pump(timeout < 0 ? 1000 : timeout)) {
+        return -1;
+    }
+    return timeout >= 0 && SDL_GetTicks() - start >= (Uint32)timeout ? 0 : 1;
+}
+
+static void PUREC_SendWakeupEvent(_THIS, SDL_Window *window)
+{
+    eventfd_write(purec_wake_fd, 1);
 }
 
 static int PUREC_VideoInit(_THIS)
@@ -534,6 +605,12 @@ static int PUREC_VideoInit(_THIS)
         return SDL_SetError("Couldn't connect to the display server");
     }
     purec_connected = SDL_TRUE;
+    purec_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (purec_wake_fd >= 0) {
+        purec_wake_watch = pg_fd_watch(purec_wake_fd, PG_FD_READ, PUREC_WakeDrain, NULL);
+        _this->WaitEventTimeout = PUREC_WaitEventTimeout;
+        _this->SendWakeupEvent = PUREC_SendWakeupEvent;
+    }
     pg_screen_size(&w, &h);
     if (w <= 0 || h <= 0) {
         return SDL_SetError("No display available");
@@ -558,6 +635,13 @@ static int PUREC_VideoInit(_THIS)
 static void PUREC_VideoQuit(_THIS)
 {
     purec_window = NULL;
+    _this->WaitEventTimeout = NULL;
+    _this->SendWakeupEvent = NULL;
+    if (purec_wake_fd >= 0) {
+        pg_fd_unwatch(purec_wake_watch);
+        close(purec_wake_fd);
+        purec_wake_fd = -1;
+    }
     if (purec_connected) {
         pg_shutdown();
         purec_connected = SDL_FALSE;
