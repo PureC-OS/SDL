@@ -23,7 +23,7 @@
 #ifdef SDL_TIMER_PUREC
 
 #include "SDL_timer.h"
-#include "libc/include/purec.h"
+#include "purec.h"
 
 static SDL_bool ticks_started = SDL_FALSE;
 static Uint64 start_ms;
